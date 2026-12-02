@@ -907,11 +907,21 @@ class Resolver(object):
                                                      source=source,
                                                      source_port=source_port)
                         else:
-                            response = dns.query.udp(request, nameserver,
-                                                     timeout, port,
-                                                     source=source,
-                                                     source_port=source_port)
-                            if response.flags & dns.flags.TC:
+                            # Keep listening past junk, mismatched or
+                            # unexpected-source datagrams until the real
+                            # response arrives or the timeout expires.
+                            try:
+                                response = dns.query.udp(
+                                    request, nameserver, timeout, port,
+                                    source=source,
+                                    source_port=source_port,
+                                    ignore_unexpected=True,
+                                    ignore_errors=True,
+                                    raise_on_truncation=True)
+                                truncated = response.flags & dns.flags.TC
+                            except dns.message.Truncated:
+                                truncated = True
+                            if truncated:
                                 # Response truncated; retry with TCP.
                                 tcp_attempt = True
                                 timeout = self._compute_timeout(start, lifetime)

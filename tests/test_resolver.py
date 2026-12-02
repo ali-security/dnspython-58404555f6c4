@@ -16,17 +16,23 @@
 # OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 from io import StringIO
+import contextlib
 import select
 import sys
 import socket
 import time
 import unittest
 
+import dns.exception
+import dns.flags
 import dns.message
 import dns.name
+import dns.query
+import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
+import dns.rrset
 from dns._compat import xrange, PY3
 
 # Some tests require the internet to be available to run, so let's
@@ -421,6 +427,353 @@ class NXDOMAINExceptionTestCase(unittest.TestCase):
         self.assertTrue(e0.canonical_name == qname0)
         self.assertTrue(e1.canonical_name == dns.name.from_text(cname1))
         self.assertTrue(e2.canonical_name == dns.name.from_text(cname2))
+
+
+is_first = {
+    0: True
+}
+
+
+@contextlib.contextmanager
+def mock_udp_recv(wire1, from1, wire2, from2):
+    saved = dns.query._udp_recv
+    is_first[0] = True
+
+    def mock(sock, max_size, expiration):
+        if is_first[0]:
+            is_first[0] = False
+            return wire1, from1
+        else:
+            return wire2, from2
+
+    try:
+        dns.query._udp_recv = mock
+        yield
+    finally:
+        dns.query._udp_recv = saved
+
+
+class IgnoreErrors(unittest.TestCase):
+    def setUp(self):
+        self.q = dns.message.make_query("example.", "A")
+        self.good_r = dns.message.make_response(self.q)
+        self.good_r.set_rcode(dns.rcode.NXDOMAIN)
+        self.good_r_wire = self.good_r.to_wire()
+
+    def mock_receive(
+        self,
+        wire1,
+        from1,
+        wire2,
+        from2,
+        ignore_unexpected=True,
+        ignore_errors=True,
+        raise_on_truncation=False,
+        good_r=None,
+    ):
+        if good_r is None:
+            good_r = self.good_r
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            with mock_udp_recv(wire1, from1, wire2, from2):
+                (r, when) = dns.query.receive_udp(
+                    s,
+                    ("127.0.0.1", 53),
+                    time.time() + 2,
+                    ignore_unexpected=ignore_unexpected,
+                    ignore_errors=ignore_errors,
+                    raise_on_truncation=raise_on_truncation,
+                    query=self.q,
+                )
+                self.assertEqual(r, good_r)
+        finally:
+            s.close()
+
+    def test_good_mock(self):
+        self.mock_receive(self.good_r_wire, ("127.0.0.1", 53), None, None)
+
+    def test_bad_address(self):
+        self.mock_receive(
+            self.good_r_wire, ("127.0.0.2", 53), self.good_r_wire, ("127.0.0.1", 53)
+        )
+
+    def test_bad_id(self):
+        bad_r = dns.message.make_response(self.q)
+        bad_r.id += 1
+        bad_r_wire = bad_r.to_wire()
+        self.mock_receive(
+            bad_r_wire, ("127.0.0.1", 53), self.good_r_wire, ("127.0.0.1", 53)
+        )
+
+    def test_bad_wire(self):
+        bad_r = dns.message.make_response(self.q)
+        bad_r.id += 1
+        bad_r_wire = bad_r.to_wire()
+        self.mock_receive(
+            bad_r_wire[:10], ("127.0.0.1", 53), self.good_r_wire, ("127.0.0.1", 53)
+        )
+
+    def test_good_wire_with_truncation_flag_and_no_truncation_raise(self):
+        tc_r = dns.message.make_response(self.q)
+        tc_r.flags |= dns.flags.TC
+        tc_r_wire = tc_r.to_wire()
+        self.mock_receive(
+            tc_r_wire, ("127.0.0.1", 53), None, None, good_r=tc_r
+        )
+
+    def test_good_wire_with_truncation_flag_and_truncation_raise(self):
+        def good():
+            tc_r = dns.message.make_response(self.q)
+            tc_r.flags |= dns.flags.TC
+            tc_r_wire = tc_r.to_wire()
+            self.mock_receive(
+                tc_r_wire, ("127.0.0.1", 53), None, None, raise_on_truncation=True,
+            )
+        self.assertRaises(dns.message.Truncated, good)
+
+    def test_wrong_id_wire_with_truncation_flag_and_no_truncation_raise(self):
+        bad_r = dns.message.make_response(self.q)
+        bad_r.id += 1
+        bad_r.flags |= dns.flags.TC
+        bad_r_wire = bad_r.to_wire()
+        self.mock_receive(
+            bad_r_wire, ("127.0.0.1", 53), self.good_r_wire, ("127.0.0.1", 53)
+        )
+
+    def test_wrong_id_wire_with_truncation_flag_and_truncation_raise(self):
+        bad_r = dns.message.make_response(self.q)
+        bad_r.id += 1
+        bad_r.flags |= dns.flags.TC
+        bad_r_wire = bad_r.to_wire()
+        self.mock_receive(
+            bad_r_wire, ("127.0.0.1", 53), self.good_r_wire, ("127.0.0.1", 53),
+            raise_on_truncation=True
+        )
+
+    def test_bad_wire_not_ignored(self):
+        bad_r = dns.message.make_response(self.q)
+        bad_r.id += 1
+        bad_r_wire = bad_r.to_wire()
+
+        def bad():
+            self.mock_receive(
+                bad_r_wire[:10],
+                ("127.0.0.1", 53),
+                self.good_r_wire,
+                ("127.0.0.1", 53),
+                ignore_errors=False,
+            )
+
+        self.assertRaises(dns.message.ShortHeader, bad)
+
+    def test_not_response_not_ignored_udp_level(self):
+        def bad():
+            bad_r = dns.message.make_response(self.q)
+            bad_r.id += 1
+            bad_r_wire = bad_r.to_wire()
+            with mock_udp_recv(
+                bad_r_wire, ("127.0.0.1", 53), self.good_r_wire, ("127.0.0.1", 53)
+            ):
+                dns.query.udp(self.good_r, "127.0.0.1")
+        self.assertRaises(dns.query.BadResponse, bad)
+
+
+# Datagram builders for the resolver-level tests below.  Each one takes the
+# query the resolver actually sent (its id is random) and returns the
+# ``(wire, from_address)`` pair the fake socket hands back to dns.query.
+
+_SERVER = ('127.0.0.1', 53)
+
+
+def _answer(query, address):
+    response = dns.message.make_response(query)
+    response.answer.append(
+        dns.rrset.from_text(query.question[0].name, 300, dns.rdataclass.IN,
+                            dns.rdatatype.A, address))
+    return response
+
+
+def _genuine(query):
+    return (_answer(query, '10.0.0.1').to_wire(), _SERVER)
+
+
+def _junk(query):
+    return (b'\x00\x01\x02\x03', _SERVER)
+
+
+def _mangled(query):
+    # Claims to be the response (right id and question) but is cut short
+    # in the middle of the answer section.
+    return (_answer(query, '10.6.6.6').to_wire()[:-2], _SERVER)
+
+
+def _wrong_id(query):
+    forged = _answer(query, '10.6.6.6')
+    forged.id = (query.id + 1) & 0xffff
+    return (forged.to_wire(), _SERVER)
+
+
+def _wrong_question(query):
+    other = dns.message.make_query('evil.example.', dns.rdatatype.A)
+    other.id = query.id
+    return (_answer(other, '10.6.6.6').to_wire(), _SERVER)
+
+
+def _unexpected_source(query):
+    return (_answer(query, '10.6.6.6').to_wire(), ('127.0.0.2', 53))
+
+
+def _truncated(query):
+    response = dns.message.make_response(query)
+    response.flags |= dns.flags.TC
+    return (response.to_wire(), _SERVER)
+
+
+def _truncated_and_cut(query):
+    response = _answer(query, '10.0.0.1')
+    response.flags |= dns.flags.TC
+    return (response.to_wire()[:-2], _SERVER)
+
+
+def _spoofed_truncated(query):
+    forged = dns.message.make_response(query)
+    forged.id = (query.id + 1) & 0xffff
+    forged.flags |= dns.flags.TC
+    return (forged.to_wire(), _SERVER)
+
+
+class _FakeUDPSocket(object):
+    """Stands in for the socket dns.query.udp() creates.  Each query sent is
+    decoded and recorded; each recvfrom() returns the next scripted datagram,
+    built against the query in flight."""
+
+    def __init__(self, network, af):
+        self.network = network
+        self.family = af
+
+    def setblocking(self, flag):
+        pass
+
+    def bind(self, source):
+        pass
+
+    def sendto(self, data, destination):
+        self.network.queries.append(dns.message.from_wire(data))
+        return len(data)
+
+    def recvfrom(self, max_size):
+        if not self.network.datagrams:
+            # Nothing else is coming; behave like the read timing out.
+            raise dns.exception.Timeout
+        make_datagram = self.network.datagrams.pop(0)
+        return make_datagram(self.network.queries[-1])
+
+    def close(self):
+        pass
+
+
+class ResolverUDPSpoofingTestCase(unittest.TestCase):
+    """CVE-2023-29483: datagrams racing the real UDP answer must neither be
+    accepted nor make the stub resolver give up before the real answer
+    arrives, while a genuine truncated answer still falls back to TCP."""
+
+    def setUp(self):
+        self.saved = (dns.query.socket_factory, dns.query._wait_for_readable,
+                      dns.query._wait_for_writable, dns.query.tcp)
+        self.datagrams = []
+        self.queries = []
+        self.tcp_queries = []
+        dns.query.socket_factory = self._socket
+        dns.query._wait_for_readable = self._ready
+        dns.query._wait_for_writable = self._ready
+        dns.query.tcp = self._tcp
+        self.resolver = dns.resolver.Resolver(configure=False)
+        self.resolver.nameservers = [_SERVER[0]]
+        self.resolver.lifetime = 2.0
+
+    def tearDown(self):
+        (dns.query.socket_factory, dns.query._wait_for_readable,
+         dns.query._wait_for_writable, dns.query.tcp) = self.saved
+
+    def _socket(self, af, kind, proto=0):
+        return _FakeUDPSocket(self, af)
+
+    def _ready(self, sock, expiration):
+        pass
+
+    def _tcp(self, q, where, timeout=None, port=53, af=None, source=None,
+             source_port=0, one_rr_per_rrset=False, ignore_trailing=False):
+        self.tcp_queries.append((where, port))
+        return dns.message.from_wire(_answer(q, '10.0.0.2').to_wire())
+
+    def resolve(self, *datagrams):
+        self.datagrams.extend(datagrams)
+        answer = self.resolver.query('www.example.', 'A')
+        return [rdata.to_text() for rdata in answer.rrset]
+
+    def test_genuine_answer(self):
+        self.assertEqual(self.resolve(_genuine), ['10.0.0.1'])
+        self.assertEqual(len(self.queries), 1)
+        self.assertEqual(self.tcp_queries, [])
+
+    def test_junk_before_answer_is_ignored(self):
+        self.assertEqual(self.resolve(_junk, _genuine), ['10.0.0.1'])
+        self.assertEqual(len(self.queries), 1)
+
+    def test_mangled_response_before_answer_is_ignored(self):
+        self.assertEqual(self.resolve(_mangled, _genuine), ['10.0.0.1'])
+        self.assertEqual(len(self.queries), 1)
+
+    def test_wrong_id_before_answer_is_ignored(self):
+        self.assertEqual(self.resolve(_wrong_id, _genuine), ['10.0.0.1'])
+        self.assertEqual(len(self.queries), 1)
+
+    def test_wrong_question_before_answer_is_ignored(self):
+        self.assertEqual(self.resolve(_wrong_question, _genuine), ['10.0.0.1'])
+        self.assertEqual(len(self.queries), 1)
+
+    def test_unexpected_source_before_answer_is_ignored(self):
+        self.assertEqual(self.resolve(_unexpected_source, _genuine),
+                         ['10.0.0.1'])
+        self.assertEqual(len(self.queries), 1)
+
+    def test_spoofed_truncation_is_ignored(self):
+        self.assertEqual(self.resolve(_spoofed_truncated, _genuine),
+                         ['10.0.0.1'])
+        self.assertEqual(len(self.queries), 1)
+        self.assertEqual(self.tcp_queries, [])
+
+    def test_attack_burst_before_answer_is_ignored(self):
+        self.assertEqual(self.resolve(_junk, _unexpected_source, _wrong_id,
+                                      _spoofed_truncated, _mangled,
+                                      _wrong_question, _genuine),
+                         ['10.0.0.1'])
+        self.assertEqual(len(self.queries), 1)
+        self.assertEqual(self.tcp_queries, [])
+
+    def test_truncated_answer_falls_back_to_tcp(self):
+        self.assertEqual(self.resolve(_truncated), ['10.0.0.2'])
+        self.assertEqual(len(self.queries), 1)
+        self.assertEqual(self.tcp_queries, [(_SERVER[0], 53)])
+
+    def test_cut_truncated_answer_falls_back_to_tcp(self):
+        self.assertEqual(self.resolve(_truncated_and_cut), ['10.0.0.2'])
+        self.assertEqual(self.tcp_queries, [(_SERVER[0], 53)])
+
+    def test_truncated_answer_after_junk_falls_back_to_tcp(self):
+        self.assertEqual(self.resolve(_junk, _spoofed_truncated, _truncated),
+                         ['10.0.0.2'])
+        self.assertEqual(len(self.queries), 1)
+        self.assertEqual(self.tcp_queries, [(_SERVER[0], 53)])
+
+    def test_only_junk_times_out(self):
+        # With nothing genuine arriving the resolver keeps listening (and
+        # retrying) until its lifetime expires, rather than accepting junk.
+        self.resolver.lifetime = 0.5
+        self.datagrams.extend([_junk, _wrong_id, _unexpected_source] * 20)
+        self.assertRaises(dns.exception.Timeout, self.resolver.query,
+                          'www.example.', 'A')
+        self.assertEqual(self.tcp_queries, [])
 
 
 if __name__ == '__main__':
