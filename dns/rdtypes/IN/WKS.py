@@ -18,6 +18,7 @@
 import socket
 import struct
 
+import dns.exception
 import dns.ipv4
 import dns.rdata
 from dns._compat import xrange
@@ -48,6 +49,10 @@ class WKS(dns.rdata.Rdata):
             self.bitmap = bytearray(bitmap)
         else:
             self.bitmap = bitmap
+        if len(self.bitmap) > 8192:
+            raise ValueError(
+                "service bitmap must be between 0 and 8192 bytes inclusive"
+            )
 
     def to_text(self, origin=None, relativize=True, **kw):
         bits = []
@@ -82,11 +87,13 @@ class WKS(dns.rdata.Rdata):
                 else:
                     protocol_text = "tcp"
                 serv = socket.getservbyname(token.value, protocol_text)
+            if serv < 0 or serv > 65535:
+                raise dns.exception.SyntaxError(
+                    "service must be between 0 and 65535 inclusive")
             i = serv // 8
             l = len(bitmap)
             if l < i + 1:
-                for j in xrange(l, i + 1):
-                    bitmap.append(0)
+                bitmap.extend(bytearray(i + 1 - l))
             bitmap[i] = bitmap[i] | (0x80 >> (serv % 8))
         bitmap = dns.rdata._truncate_bitmap(bitmap)
         return cls(rdclass, rdtype, address, protocol, bitmap)
@@ -103,5 +110,8 @@ class WKS(dns.rdata.Rdata):
         protocol, = struct.unpack('!B', wire[current + 4: current + 5])
         current += 5
         rdlen -= 5
+        if rdlen > 8192:
+            raise dns.exception.FormError(
+                "service bitmap must be between 0 and 8192 bytes inclusive")
         bitmap = wire[current: current + rdlen].unwrap()
         return cls(rdclass, rdtype, address, protocol, bitmap)

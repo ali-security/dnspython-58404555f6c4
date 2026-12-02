@@ -15,11 +15,14 @@
 # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
 # OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+import binascii
 import unittest
 
+import dns.exception
 import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
+from dns.rdtypes.IN.WKS import WKS
 
 import tests.ttxt_module
 
@@ -46,6 +49,37 @@ class RdataTestCase(unittest.TestCase):
             TTXTTWO = dns.rdatatype.TXT
             dns.rdata.register_type(tests.ttxt_module, TTXTTWO, 'TTXTTWO')
         self.failUnlessRaises(dns.rdata.RdatatypeExists, bad)
+
+    def test_wks_bounds(self):
+        IN = dns.rdataclass.IN
+        WKS_TYPE = dns.rdatatype.WKS
+        rd = dns.rdata.from_text(IN, WKS_TYPE, "10.0.0.1 udp 0")
+        self.assertEqual(rd.bitmap, b"\x80")
+        rd = dns.rdata.from_text(IN, WKS_TYPE, "10.0.0.1 udp 65535")
+        self.assertEqual(len(rd.bitmap), 8192)
+        self.assertEqual(rd.bitmap[-1], 1)
+        with self.assertRaises(dns.exception.SyntaxError):
+            dns.rdata.from_text(IN, WKS_TYPE, "10.0.0.1 udp 65536")
+        # a huge service number must be rejected before the bitmap is grown
+        with self.assertRaises(dns.exception.SyntaxError):
+            dns.rdata.from_text(IN, WKS_TYPE, "10.0.0.1 udp 16777215")
+        # test direct invocation of the constructor too
+        WKS(IN, WKS_TYPE, "10.0.0.1", 1, bytearray())
+        WKS(IN, WKS_TYPE, "10.0.0.1", 1, bytearray(8192))
+        with self.assertRaises(ValueError):
+            WKS(IN, WKS_TYPE, "10.0.0.1", 1, bytearray(8193))
+        # wire format: address + protocol + bitmap
+        prefix = b"\x0a\x00\x00\x01\x11"
+        wire = prefix + b"\x00" * 8191 + b"\x01"
+        rd = dns.rdata.from_wire(IN, WKS_TYPE, wire, 0, len(wire))
+        self.assertEqual(len(rd.bitmap), 8192)
+        wire = prefix + b"\x00" * 8192 + b"\x01"
+        with self.assertRaises(dns.exception.FormError):
+            dns.rdata.from_wire(IN, WKS_TYPE, wire, 0, len(wire))
+        # generic (RFC 3597) text syntax goes through the wire parser
+        text = r"\# %d %s" % (len(wire), binascii.hexlify(wire).decode())
+        with self.assertRaises(dns.exception.FormError):
+            dns.rdata.from_text(IN, WKS_TYPE, text)
 
 if __name__ == '__main__':
     unittest.main()
