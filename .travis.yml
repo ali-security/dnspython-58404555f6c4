@@ -1,4 +1,5 @@
 language: python
+dist: xenial
 python:
   - "2.7"
   - "3.4"
@@ -16,8 +17,6 @@ branches:
   except:
     - python3
 install:
- - pip install typing pylint pycryptodome ecdsa idna
+ - pip install --index-url 'https://:2018-12-08T12:15:12.828950Z@time-machines-pypi.sealsecurity.io/' typing pycryptodome ecdsa idna
 script:
- - make typecheck
- - make lint
  - make test

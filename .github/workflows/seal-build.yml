@@ -1,0 +1,28 @@
+name: seal-build
+
+# Build-and-pack only: the test suite runs on Travis (.travis.yml).
+on:
+  workflow_dispatch:
+
+jobs:
+  pack:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.7"
+          cache: pip
+          cache-dependency-path: setup.py
+      # setuptools 38.5.2 + wheel 0.30.0 reproduce the released metadata
+      # (Metadata-Version 1.2, Description-Content-Type: UNKNOWN, metadata.json).
+      - name: Install release-era packaging tools
+        run: python -m pip install "setuptools==38.5.2" "wheel==0.30.0"
+      - name: Build sdist (zip) and universal wheel
+        run: python setup.py sdist --formats=zip bdist_wheel
+      - run: ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
