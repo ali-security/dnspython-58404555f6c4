@@ -66,6 +66,10 @@ class BadPointer(dns.exception.FormError):
     """A DNS compression pointer points forward instead of backward."""
 
 
+class PointerChainTooLong(dns.exception.FormError):
+    """A DNS compression pointer chain was too long."""
+
+
 class BadLabelType(dns.exception.FormError):
     """The label type in DNS name wire format is unknown."""
 
@@ -942,6 +946,9 @@ def from_text(text, origin=root, idna_codec=None):
     return Name(labels)
 
 
+MAX_COMPRESSION_POINTER_CHAIN = 16
+
+
 def from_wire(message, current):
     """Convert possibly compressed wire format into a Name.
 
@@ -953,6 +960,9 @@ def from_wire(message, current):
 
     Raises ``dns.name.BadPointer`` if a compression pointer did not
     point backwards in the message.
+
+    Raises ``dns.name.PointerChainTooLong`` if the compression pointer
+    chain was too long.
 
     Raises ``dns.name.BadLabelType`` if an invalid label type was encountered.
 
@@ -984,6 +994,8 @@ def from_wire(message, current):
                 raise BadPointer
             biggest_pointer = current
             hops += 1
+            if hops > MAX_COMPRESSION_POINTER_CHAIN:
+                raise PointerChainTooLong
         else:
             raise BadLabelType
         count = message[current]
